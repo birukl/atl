@@ -36,4 +36,4 @@ jobs:
           AI_BOT: ${{ secrets.AI_BOT }}
           TARGET: ${{ secrets.TARGET }}      # leave empty to comment under the post
           ARMED: ${{ inputs.armed || 'false' }}
-        run: python -u tg_ai_answer.py
+        run: python -u sunans.py
