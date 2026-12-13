@@ -24,7 +24,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
 
       - run: pip install telethon
 
@@ -37,4 +36,4 @@ jobs:
           AI_BOT: ${{ secrets.AI_BOT }}
           TARGET: ${{ secrets.TARGET }}      # leave empty to comment under the post
           ARMED: ${{ inputs.armed || 'false' }}
-        run: python -u sunans.py
+        run: python -u tg_ai_answer.py
