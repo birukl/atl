@@ -12,11 +12,17 @@ You can flip it while running:
     - send  on / off / status  to your "Saved Messages" (works on server/Colab/GitHub too)
 """
 import asyncio
+import io
 import os
 import re
 import time
 
 from telethon import TelegramClient, events, utils
+from telethon.errors import FloodWaitError
+from telethon.tl import types
+from telethon.tl.functions.channels import GetFullChannelRequest
+from telethon.tl.functions.users import GetFullUserRequest
+from telethon.tl.types import PeerChannel
 from telethon.sessions import StringSession
 
 # ====================== SETTINGS ======================
@@ -42,6 +48,7 @@ ARMED = os.environ.get("ARMED", "false").lower() == "true" # False = listen only
 #                  if one of OTHER_ACCOUNTS already commented, it stays quiet, if not, it answers)
 BACKUP_DELAY = float(os.environ.get("BACKUP_DELAY", "0"))
 OTHER_ACCOUNTS = {int(x) for x in os.environ.get("OTHER_ACCOUNTS", "").replace(" ", "").split(",") if x}  # numeric user ids
+POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL", "1.5"))   # safety net: also check the channel every N sec (0 = off)
 ANSWER_TIMEOUT = 40              # seconds to wait for the bot's real answer
 DEBUG_ALL_CHATS = False          # True = print chat id of EVERY incoming message (to find the right id)
 
@@ -53,17 +60,19 @@ PROMPT = (
 )
 
 # "processing" style messages from the bot (short messages containing these are skipped)
-PROCESSING_WORDS = (
-    "processing", "thinking", "please wait", "wait", "typing", "generating",
-    "loading", "working on", "one moment", "just a moment", "⏳", "🤔", "⌛",
+PROCESSING_WORDS = (   # skipped on their own (also when the message is long, up to 200 chars)
+    "processing", "please wait", "one moment", "just a moment", "working on",
+    "in progress", "image recognition", "processes your request",
+    "⏳", "🤔", "⌛", "⌨",
 )
+WEAK_WORDS = ("wait", "thinking", "typing", "generating", "loading")   # skipped only together with "..."
 # ad words (ads are ALSO skipped if they have image/media or url buttons)
 AD_WORDS = ("http", "t.me/", "www.", "sponsor", "promo", "advert")
 # =====================================================
 
 client = TelegramClient(SESSION, API_ID, API_HASH)
 S = {"channel": None, "channel_id": None, "bot_id": None,
-     "fut": None, "sent_id": 0}
+     "fut": None, "sent_id": 0, "seen": set(), "last_id": 0}
 
 
 # ---------- helpers ----------
@@ -79,7 +88,11 @@ def is_processing(text: str) -> bool:
         return True
     if re.fullmatch(r"[\W_]+", t):          # only dots / emoji / symbols
         return True
-    return len(t) < 80 and any(w in t for w in PROCESSING_WORDS)
+    if len(t) < 200 and any(w in t for w in PROCESSING_WORDS):
+        return True
+    if len(t) >= 80:                         # long text = a real answer
+        return False
+    return ("..." in t or "…" in t) and any(w in t for w in WEAK_WORDS)
 
 
 def is_ad(m) -> bool:
@@ -99,24 +112,47 @@ def clean(text: str) -> str:
     return text[:500]
 
 
-# ---------- 1) watch the channel ----------
+# ---------- 1) watch the channel (live events + polling safety net) ----------
 @client.on(events.NewMessage())
 async def on_any_message(event):
     if DEBUG_ALL_CHATS:
         print(f"[DEBUG] chat_id={event.chat_id} msg={event.id}")
+    if event.chat_id == S["channel_id"]:
+        await handle_post(event.message, "event")
 
-    if event.chat_id != S["channel_id"]:
-        return
 
-    msg = event.message
+async def handle_post(msg, via):
     text = msg.raw_text or ""
-    print(f"[LISTEN] post #{msg.id} | photo={bool(msg.photo)} | text={text[:60]!r}")
+    if msg.id in S["seen"]:                   # already handled (event + poll can both see it)
+        return
+    if not text and not msg.photo:            # service message / empty post
+        return
+    S["seen"].add(msg.id)
+    S["last_id"] = max(S["last_id"], msg.id)
+
+    lag = time.time() - msg.date.timestamp()  # how late Telegram delivered the post to us
+    print(f"[LISTEN] post #{msg.id} via={via} | lag={lag:.1f}s | photo={bool(msg.photo)} | text={text[:60]!r}")
 
     if not ARMED:
         return                                # listening only
-    if not text and not msg.photo:
-        return
     await ask_and_answer(msg)
+
+
+async def poller():
+    """Safety net: if Telegram does not push the post to us, we still find it by asking."""
+    while True:
+        await asyncio.sleep(POLL_INTERVAL)
+        try:
+            msgs = await client.get_messages(S["channel"], limit=3, min_id=S["last_id"])
+        except FloodWaitError as e:
+            await asyncio.sleep(e.seconds + 1)
+            continue
+        except Exception as e:
+            print(f"[POLL] error: {e!r}")
+            continue
+        for m in sorted(msgs, key=lambda x: x.id):
+            if m.id > S["last_id"] and m.id not in S["seen"]:
+                asyncio.create_task(handle_post(m, "poll"))
 
 
 async def ask_and_answer(msg):
@@ -128,13 +164,20 @@ async def ask_and_answer(msg):
     caption = f"{PROMPT}\n\nQUESTION:\n{msg.raw_text or ''}".strip()
     t0 = time.perf_counter()
 
-    if msg.photo:                             # re-uses the photo, no download = fast
-        sent = await client.send_file(S["bot_id"], msg.photo, caption=caption)
+    if msg.photo:
+        try:                                  # re-uses the photo, no download = fast
+            sent = await client.send_file(S["bot_id"], msg.photo, caption=caption)
+        except Exception as e:                # e.g. channel with "restrict saving content"
+            print(f"[PHOTO] send by reference failed ({e.__class__.__name__}) -> download + upload")
+            buf = io.BytesIO(await msg.download_media(file=bytes))
+            buf.name = "question.jpg"
+            sent = await client.send_file(S["bot_id"], buf, caption=caption)
     else:
         sent = await client.send_message(S["bot_id"], caption)
 
     fut = client.loop.create_future()         # set right after send, no await between
     S["fut"], S["sent_id"] = fut, sent.id
+    t_sent = time.perf_counter()
 
     try:
         answer = await asyncio.wait_for(fut, ANSWER_TIMEOUT)
@@ -144,6 +187,8 @@ async def ask_and_answer(msg):
     except asyncio.CancelledError:
         print(f"[SKIP] post #{msg.id} replaced by a newer post")
         return
+
+    t_got = time.perf_counter()
 
     # backup logic: wait until BACKUP_DELAY (counted from the post), then see if someone already answered
     if BACKUP_DELAY > 0:
@@ -155,11 +200,15 @@ async def ask_and_answer(msg):
             return
         print(f"[BACKUP] nobody answered post #{msg.id} -> answering now")
 
+    t_ready = time.perf_counter()
     if TARGET:
         await client.send_message(TARGET, answer)
     else:
         await client.send_message(S["channel"], answer, comment_to=msg.id)
-    print(f"[ANSWER] {answer!r}  ({time.perf_counter() - t0:.1f}s)")
+    t_end = time.perf_counter()
+    print(f"[ANSWER] {answer!r}")
+    print(f"[TIME] send_to_bot={t_sent - t0:.2f}s | bot_reply={t_got - t_sent:.2f}s | "
+          f"backup_wait={t_ready - t_got:.2f}s | post_answer={t_end - t_ready:.2f}s | total={t_end - t0:.2f}s")
 
 
 async def already_answered(post_id) -> bool:
@@ -230,12 +279,58 @@ async def console():
 
 
 # ---------- main ----------
+def fmt_status(st) -> str:
+    if isinstance(st, types.UserStatusOnline):
+        return "online now"
+    if isinstance(st, types.UserStatusOffline):
+        return f"last seen {st.was_online:%Y-%m-%d %H:%M} UTC"
+    if isinstance(st, types.UserStatusRecently):
+        return "last seen recently"
+    if isinstance(st, types.UserStatusLastWeek):
+        return "last seen within a week"
+    if isinstance(st, types.UserStatusLastMonth):
+        return "last seen within a month"
+    return "last seen hidden/unknown"
+
+
+async def show_target():
+    """Prints who TARGET really is (name, username, bio, last seen) so you can confirm it."""
+    if not TARGET:
+        print("[TARGET] none -> answers are posted as a COMMENT under the post")
+        return
+    try:
+        ent = await client.get_entity(TARGET)
+        if isinstance(ent, types.User):
+            full = await client(GetFullUserRequest(ent))
+            name = " ".join(x for x in (ent.first_name, ent.last_name) if x)
+            print(f"[TARGET] {'bot' if ent.bot else 'user'}: {name} (@{ent.username})  id={ent.id}")
+            print(f"[TARGET] bio    : {full.full_user.about or '-'}")
+            print(f"[TARGET] status : {'bot (no last seen)' if ent.bot else fmt_status(ent.status)}")
+        else:
+            about = "-"
+            if isinstance(ent, types.Channel):
+                about = (await client(GetFullChannelRequest(ent))).full_chat.about or "-"
+            print(f"[TARGET] chat/channel: {getattr(ent, 'title', TARGET)}  id={utils.get_peer_id(ent)}")
+            print(f"[TARGET] about  : {about}")
+    except Exception as e:
+        print(f"[TARGET] WARNING: could not look up {TARGET!r} ({e.__class__.__name__}) -> check the TARGET secret")
+
+
+async def resolve(v):
+    if isinstance(v, int) and v > 0:          # bare channel id without -100
+        try:
+            return await client.get_entity(PeerChannel(v))
+        except Exception:
+            pass
+    return await client.get_entity(v)
+
+
 async def main():
     await client.start()
     me = await client.get_me()
     await client.get_dialogs()                # fills the cache so ids/usernames resolve
 
-    S["channel"] = await client.get_entity(CHANNEL)
+    S["channel"] = await resolve(CHANNEL)
     S["channel_id"] = utils.get_peer_id(S["channel"])
     bot = await client.get_entity(AI_BOT)
     S["bot_id"] = bot.id
@@ -244,11 +339,27 @@ async def main():
     print(f"[START] channel : {getattr(S['channel'], 'title', CHANNEL)}  id={S['channel_id']}")
     print(f"[START] ai bot  : @{bot.username}")
     print(f"[START] backup  : delay={BACKUP_DELAY}s  others={sorted(OTHER_ACCOUNTS) or '-'}")
-    print(f"[START] target  : {TARGET or 'comment under the post'}")
+    await show_target()
+
+    # ---- self-check: proves the channel is the right one and readable ----
+    try:
+        await client.get_permissions(S["channel"], me)
+        print("[CHECK] this account is a member of the channel: OK")
+    except Exception as e:
+        print(f"[CHECK] WARNING: cannot confirm membership ({e.__class__.__name__}) -> JOIN the channel with this account!")
+    last = await client.get_messages(S["channel"], limit=1)
+    if last:
+        S["last_id"] = last[0].id
+        print(f"[CHECK] latest post in channel: #{last[0].id} {(last[0].raw_text or '[photo]')[:50]!r}  <- is this the right channel?")
+    else:
+        print("[CHECK] WARNING: no readable posts in this channel (wrong channel, or not a member?)")
+
     set_armed(ARMED)
-    print("[READY] listening...  (type on / off / status)")
+    print(f"[READY] listening...  (type on / off / status)  poll={POLL_INTERVAL}s")
 
     asyncio.create_task(console())
+    if POLL_INTERVAL > 0:
+        asyncio.create_task(poller())
     await client.run_until_disconnected()
 
 
