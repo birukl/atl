@@ -1,0 +1,42 @@
+name: sunans
+
+on:
+  workflow_dispatch:
+    inputs:
+      armed:
+        description: "Start answering? (false = listen only)"
+        default: "false"
+        type: choice
+        options: ["false", "true"]
+  schedule:
+    - cron: "0 */6 * * *"      # restart every 6h (a job can live max ~6h)
+
+# never run two copies with the same session (Telegram kills the session if you do)
+concurrency:
+  group: tg-ai-answer
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install telethon
+
+      - name: Run listener
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+          SESSION_STRING: ${{ secrets.SESSION_STRING }}
+          CHANNEL: ${{ secrets.CHANNEL }}
+          AI_BOT: ${{ secrets.AI_BOT }}
+          TARGET: ${{ secrets.TARGET }}      # leave empty to comment under the post
+          ARMED: ${{ inputs.armed || 'false' }}
+        run: python -u sunans.py
