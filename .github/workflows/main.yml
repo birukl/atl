@@ -1,4 +1,4 @@
-name: sunans
+name: tg-ai-answer
 
 on:
   workflow_dispatch:
@@ -8,8 +8,6 @@ on:
         default: "false"
         type: choice
         options: ["false", "true"]
-  schedule:
-    - cron: "0 */6 * * *"      # restart every 6h (a job can live max ~6h)
 
 # never run two copies with the same session (Telegram kills the session if you do)
 concurrency:
@@ -19,7 +17,7 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 355
+    timeout-minutes: 160      # stops itself after ~2h40m
     steps:
       - uses: actions/checkout@v4
 
