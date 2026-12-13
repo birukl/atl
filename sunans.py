@@ -26,11 +26,22 @@ API_HASH = os.environ.get("API_HASH", "your_api_hash")
 SESSION_STRING = os.environ.get("SESSION_STRING")          # from gen_session.py
 SESSION = StringSession(SESSION_STRING) if SESSION_STRING else "tg_ai_answer"
 
-CHANNEL = os.environ.get("CHANNEL", "@channel_username")   # channel to watch (or -100xxxxxxxxxx)
-AI_BOT = os.environ.get("AI_BOT", "@chat_bot_username")    # the AI bot that answers
-TARGET = os.environ.get("TARGET") or None                  # "@someone" -> send there | None -> comment under the post
+def peer(v):
+    """'@name' and 'name' both work; a numeric id like -1001234567890 becomes an int."""
+    v = (v or "").strip()
+    return int(v) if re.fullmatch(r"-?\d+", v) else (v or None)
+
+CHANNEL = peer(os.environ.get("CHANNEL", "@channel_username"))   # channel to watch (with or without @, or -100xxxxxxxxxx)
+AI_BOT = peer(os.environ.get("AI_BOT", "@chat_bot_username"))    # the AI bot that answers
+TARGET = peer(os.environ.get("TARGET"))                          # "@someone" -> send there | None -> comment under the post
 
 ARMED = os.environ.get("ARMED", "false").lower() == "true" # False = listen only | True = answer
+# --- BACKUP MODE ---
+# Primary account: BACKUP_DELAY = 0  (answers at once)
+# Backup account : BACKUP_DELAY = 6  (gets its answer ready too, but waits until 6s after the post;
+#                  if one of OTHER_ACCOUNTS already commented, it stays quiet, if not, it answers)
+BACKUP_DELAY = float(os.environ.get("BACKUP_DELAY", "0"))
+OTHER_ACCOUNTS = {int(x) for x in os.environ.get("OTHER_ACCOUNTS", "").replace(" ", "").split(",") if x}  # numeric user ids
 ANSWER_TIMEOUT = 40              # seconds to wait for the bot's real answer
 DEBUG_ALL_CHATS = False          # True = print chat id of EVERY incoming message (to find the right id)
 
@@ -134,11 +145,34 @@ async def ask_and_answer(msg):
         print(f"[SKIP] post #{msg.id} replaced by a newer post")
         return
 
+    # backup logic: wait until BACKUP_DELAY (counted from the post), then see if someone already answered
+    if BACKUP_DELAY > 0:
+        wait = BACKUP_DELAY - (time.perf_counter() - t0)
+        if wait > 0:
+            await asyncio.sleep(wait)
+        if not TARGET and await already_answered(msg.id):
+            print(f"[BACKUP] another account already answered post #{msg.id} -> staying quiet")
+            return
+        print(f"[BACKUP] nobody answered post #{msg.id} -> answering now")
+
     if TARGET:
         await client.send_message(TARGET, answer)
     else:
         await client.send_message(S["channel"], answer, comment_to=msg.id)
     print(f"[ANSWER] {answer!r}  ({time.perf_counter() - t0:.1f}s)")
+
+
+async def already_answered(post_id) -> bool:
+    """True if one of OTHER_ACCOUNTS already commented under this post."""
+    if not OTHER_ACCOUNTS:
+        return False
+    try:
+        async for m in client.iter_messages(S["channel"], reply_to=post_id, limit=30):
+            if m.sender_id in OTHER_ACCOUNTS:
+                return True
+    except Exception as e:
+        print(f"[BACKUP] could not read comments: {e!r}")
+    return False
 
 
 # ---------- 2) read the bot's replies (new messages AND edits) ----------
@@ -206,9 +240,10 @@ async def main():
     bot = await client.get_entity(AI_BOT)
     S["bot_id"] = bot.id
 
-    print(f"[START] account : {me.first_name} (@{me.username})")
+    print(f"[START] account : {me.first_name} (@{me.username})  id={me.id}")
     print(f"[START] channel : {getattr(S['channel'], 'title', CHANNEL)}  id={S['channel_id']}")
     print(f"[START] ai bot  : @{bot.username}")
+    print(f"[START] backup  : delay={BACKUP_DELAY}s  others={sorted(OTHER_ACCOUNTS) or '-'}")
     print(f"[START] target  : {TARGET or 'comment under the post'}")
     set_armed(ARMED)
     print("[READY] listening...  (type on / off / status)")
